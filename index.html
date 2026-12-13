@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>快取淘汰策略競賽 Cache Policies</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#111827;color:#e5e7eb;line-height:1.55}
+header,main,footer{max-width:1100px;margin:auto;padding:16px}h1{font-size:1.6rem}.sub,.note{color:#9ca3af}
+.card{background:#1f2937;border:1px solid #374151;border-radius:14px;padding:16px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+label{font-size:.85rem;display:block}input,select,textarea{width:100%;margin-top:4px;padding:9px;border-radius:8px;border:1px solid #4b5563;background:#111827;color:#e5e7eb;font-size:1rem}
+button{background:#7c3aed;color:#fff;border:0;border-radius:10px;padding:11px 18px;font-size:1rem;cursor:pointer;min-height:48px;margin:4px 4px 4px 0}
+button.alt{background:#374151}table{width:100%;border-collapse:collapse;font-size:.9rem}th,td{padding:7px;border-bottom:1px solid #374151;text-align:right}th:first-child,td:first-child{text-align:left}
+canvas{width:100%;height:260px;background:#0b1120;border-radius:10px}
+.slots{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.slot{min-width:44px;text-align:center;padding:8px 6px;border-radius:8px;background:#374151;font-family:ui-monospace,monospace}
+.slot.hit{background:#166534}.slot.new{background:#7c3aed}.pol{margin:10px 0}.pol b{display:inline-block;min-width:150px}
+footer{color:#9ca3af;font-size:.82rem}.best{color:#4ade80;font-weight:700}
+</style>
+</head>
+<body>
+<header><h1>🧠 快取淘汰策略競賽</h1><p class="sub">LRU、LFU、FIFO、Random、Clock、ARC 與理論上限 OPT（Belady）在同一條存取軌跡上比命中率——全部是真實實作、逐次精確計數。</p></header>
+<main>
+<section class="card"><h2>工作負載</h2><div class="grid">
+<label>軌跡類型<select id="workload">
+<option value="zipf">Zipf 分佈（熱門偏斜）</option>
+<option value="scan">掃描抗性（熱集 + 大掃描）</option>
+<option value="temporal">時間局部性（熱集漂移）</option>
+<option value="loop">循環（比快取大 1 的迴圈）</option>
+<option value="custom">自訂序列（下方輸入）</option></select></label>
+<label>存取次數<input id="n" type="number" value="2000" min="10" max="100000"></label>
+<label>鍵空間大小<input id="universe" type="number" value="100" min="2" max="10000"></label>
+<label>Zipf α（偏斜）<input id="alpha" type="number" value="1.0" min="0" max="2.5" step="0.1"></label>
+<label>快取容量（格）<input id="cap" type="number" value="20" min="1" max="1000"></label>
+<label>隨機種子<input id="seed" type="number" value="7"></label>
+</div>
+<label style="margin-top:10px">自訂序列（空白/逗號分隔，如 A B C A B D A）<textarea id="custom" rows="2">A B C A B D A B C E A B D F A B C</textarea></label>
+<p><button id="race">▶ 全部競賽</button><button id="stepInit" class="alt">逐步模式：重置</button><button id="step" class="alt">逐步 +1</button><button id="step50" class="alt">逐步 +50</button></p>
+<p class="note" id="traceInfo"></p></section>
+<section class="card"><h2>命中率結果</h2>
+<table id="tbl"><thead><tr><th>策略</th><th>命中</th><th>未命中</th><th>命中率</th><th>淘汰次數</th></tr></thead><tbody></tbody></table>
+<h3>累積命中率曲線</h3><canvas id="chart" width="950" height="260"></canvas><div id="legend" class="note"></div></section>
+<section class="card"><h2>快取內容（逐步模式 / 競賽結束狀態）</h2><div id="contents"></div>
+<p class="note">順序依各策略內部次序（LRU：左最舊→右最新；Clock 顯示指標位置；ARC 顯示 T1/T2 並附 ghost 清單大小與適應參數 p）。</p></section>
+<section class="card"><h2>策略說明</h2><ul class="note">
+<li><b>LRU</b> 淘汰最久未用；<b>LFU</b> 淘汰使用次數最少（同頻取最舊，頻率不衰減）；<b>FIFO</b> 先進先出，命中不更新次序。</li>
+<li><b>Random</b> 隨機淘汰（種子可重現）；<b>Clock</b> 二次機會：參照位元 + 圓形指標掃描。</li>
+<li><b>ARC</b> Adaptive Replacement Cache（Megiddo &amp; Modha 2003）：T1（近期）/T2（頻繁）+ ghost 清單 B1/B2，參數 p 依 ghost 命中自動適應。</li>
+<li><b>OPT/Belady</b> 淘汰未來最久才再用者——需要預知未來，只是理論上限，不可實作於真實系統。</li></ul></section>
+</main>
+<footer>免責聲明：教育用途模擬。簡化：單位大小物件、無寫入/失效/一致性成本、LFU 頻率不做老化衰減、Random 以種子 PRNG 代替真隨機、OPT 需完整未來軌跡。真實快取（CPU/DB/OS page cache）另有分段、預取、寫回等機制，命中率數字僅供比較策略機制。</footer>
+<script>
+"use strict";
+function mulberry32(seed){let a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+const POLICIES=[
+ {id:"lru",name:"LRU",color:"#38bdf8"},{id:"lfu",name:"LFU",color:"#facc15"},
+ {id:"fifo",name:"FIFO",color:"#fb923c"},{id:"random",name:"Random",color:"#f87171"},
+ {id:"clock",name:"Clock（二次機會）",color:"#a78bfa"},{id:"arc",name:"ARC",color:"#4ade80"},
+ {id:"opt",name:"OPT / Belady（上限）",color:"#e5e7eb"}];
+function base(cap){return{cap,hits:0,misses:0,evictions:0};}
+function createCache(policy,cap,opts){
+ opts=opts||{};cap=Math.max(1,cap|0);const st=base(cap);const rng=mulberry32(opts.seed==null?7:opts.seed);
+ let api;
+ if(policy==="lru"||policy==="fifo"){const m=new Map();
+  api={access(k){if(m.has(k)){st.hits++;if(policy==="lru"){m.delete(k);m.set(k,1);}return true;}
+    st.misses++;if(m.size>=cap){m.delete(m.keys().next().value);st.evictions++;}m.set(k,1);return false;},
+   contents:()=>[...m.keys()]};}
+ else if(policy==="lfu"){const m=new Map();let tick=0; // key->{freq,last}
+  api={access(k){tick++;if(m.has(k)){st.hits++;const e=m.get(k);e.freq++;e.last=tick;return true;}
+    st.misses++;if(m.size>=cap){let victim=null,ve=null;for(const[key,e]of m){if(!ve||e.freq<ve.freq||(e.freq===ve.freq&&e.last<ve.last)){victim=key;ve=e;}}
+      m.delete(victim);st.evictions++;}m.set(k,{freq:1,last:tick});return false;},
+   contents:()=>[...m.entries()].sort((a,b)=>a[1].freq-b[1].freq||a[1].last-b[1].last).map(e=>e[0]),
+   freq:k=>m.has(k)?m.get(k).freq:0};}
+ else if(policy==="random"){const m=new Set();
+  api={access(k){if(m.has(k)){st.hits++;return true;}st.misses++;
+    if(m.size>=cap){const arr=[...m];m.delete(arr[Math.floor(rng()*arr.length)]);st.evictions++;}m.add(k);return false;},
+   contents:()=>[...m]};}
+ else if(policy==="clock"){const slots=[];let hand=0; // {key,ref}
+  api={access(k){const f=slots.find(s=>s.key===k);if(f){st.hits++;f.ref=1;return true;}st.misses++;
+    if(slots.length<cap){slots.push({key:k,ref:1});return false;}
+    while(true){const s=slots[hand];if(s.ref===1){s.ref=0;hand=(hand+1)%cap;}
+      else{slots[hand]={key:k,ref:1};hand=(hand+1)%cap;st.evictions++;break;}}return false;},
+   contents:()=>slots.map(s=>s.key),hand:()=>hand,refs:()=>slots.map(s=>s.ref)};}
+ else if(policy==="arc"){
+  // Canonical ARC: T1 recent, T2 frequent, B1/B2 ghost lists, target p for |T1|
+  let T1=[],T2=[],B1=[],B2=[],p=0;
+  const has=(a,k)=>a.indexOf(k)>=0;const rm=(a,k)=>{const i=a.indexOf(k);if(i>=0)a.splice(i,1);};
+  function replace(x){
+    if(T1.length&&((T1.length>p)||(has(B2,x)&&T1.length===p))){const v=T1.shift();B1.push(v);st.evictions++;}
+    else if(T2.length){const v=T2.shift();B2.push(v);st.evictions++;}
+    else if(T1.length){const v=T1.shift();B1.push(v);st.evictions++;}
+  }
+  api={access(k){
+    if(has(T1,k)||has(T2,k)){st.hits++;rm(T1,k);rm(T2,k);T2.push(k);return true;}
+    st.misses++;
+    if(has(B1,k)){p=Math.min(cap,p+Math.max(1,B2.length/Math.max(1,B1.length)));replace(k);rm(B1,k);T2.push(k);return false;}
+    if(has(B2,k)){p=Math.max(0,p-Math.max(1,B1.length/Math.max(1,B2.length)));replace(k);rm(B2,k);T2.push(k);return false;}
+    if(T1.length+B1.length===cap){
+      if(T1.length<cap){B1.shift();replace(k);}
+      else{T1.shift();st.evictions++;}
+    }else if(T1.length+T2.length+B1.length+B2.length>=cap){
+      if(T1.length+T2.length+B1.length+B2.length===2*cap)B2.shift();
+      replace(k);
+    }
+    T1.push(k);return false;},
+   contents:()=>T1.concat(T2),
+   debug:()=>({T1:T1.slice(),T2:T2.slice(),B1:B1.slice(),B2:B2.slice(),p})};}
+ else if(policy==="opt"){const trace=opts.trace||[];let pos=0;const m=new Set();
+  // next-use positions precomputed per key
+  const positions=new Map();trace.forEach((k,i)=>{if(!positions.has(k))positions.set(k,[]);positions.get(k).push(i);});
+  function nextUse(k,after){const arr=positions.get(k)||[];let lo=0,hi=arr.length;while(lo<hi){const mid=(lo+hi)>>1;if(arr[mid]<=after)lo=mid+1;else hi=mid;}return lo<arr.length?arr[lo]:Infinity;}
+  api={access(k){const i=pos++;if(m.has(k)){st.hits++;return true;}st.misses++;
+    if(m.size>=cap){let victim=null,far=-1;for(const key of m){const nu=nextUse(key,i);if(nu>far){far=nu;victim=key;}}
+      m.delete(victim);st.evictions++;}m.add(k);return false;},
+   contents:()=>[...m]};}
+ else throw new Error("unknown policy "+policy);
+ return Object.assign(api,{policy,cap,stats:()=>({hits:st.hits,misses:st.misses,evictions:st.evictions,
+   hitRate:(st.hits+st.misses)?st.hits/(st.hits+st.misses):0})});
+}
+function parseSequence(text){return String(text).split(/[\s,，;]+/).map(s=>s.trim()).filter(Boolean);}
+function generateWorkload(kind,opts){
+ opts=Object.assign({n:2000,universe:100,alpha:1.0,seed:7,cap:20,custom:""},opts||{});
+ const rng=mulberry32(opts.seed);const out=[];
+ if(kind==="custom")return parseSequence(opts.custom);
+ if(kind==="zipf"){const w=[];let sum=0;for(let i=1;i<=opts.universe;i++){const v=1/Math.pow(i,opts.alpha);w.push(v);sum+=v;}
+   const cdf=[];let acc=0;for(const v of w){acc+=v/sum;cdf.push(acc);}
+   for(let i=0;i<opts.n;i++){const u=rng();let lo=0,hi=cdf.length-1;while(lo<hi){const mid=(lo+hi)>>1;if(cdf[mid]<u)lo=mid+1;else hi=mid;}out.push("K"+(lo+1));}
+   return out;}
+ if(kind==="scan"){const hot=Math.max(2,Math.floor(opts.cap*0.6));let scanBase=1000;
+   while(out.length<opts.n){for(let i=0;i<hot*4&&out.length<opts.n;i++)out.push("H"+(1+Math.floor(rng()*hot)));
+     for(let i=0;i<opts.cap*3&&out.length<opts.n;i++)out.push("S"+(scanBase++));} // one-pass scan, never reused
+   return out;}
+ if(kind==="temporal"){const hotSize=Math.max(2,Math.floor(opts.cap*0.8));let phase=0;
+   while(out.length<opts.n){const base=phase*hotSize;const len=Math.floor(opts.n/6);
+     for(let i=0;i<len&&out.length<opts.n;i++){out.push(rng()<0.9?"K"+(1+base+Math.floor(rng()*hotSize)):"K"+(1+Math.floor(rng()*opts.universe)));}
+     phase++;}
+   return out;}
+ if(kind==="loop"){const size=opts.cap+1;for(let i=0;i<opts.n;i++)out.push("K"+(1+(i%size)));return out;}
+ throw new Error("unknown workload "+kind);
+}
+function runRace(trace,cap,opts){
+ opts=opts||{};const sampleEvery=Math.max(1,Math.floor(trace.length/100));
+ return POLICIES.map(pol=>{
+  const c=createCache(pol.id,cap,{seed:opts.seed,trace});const curve=[];
+  trace.forEach((k,i)=>{c.access(k);if((i+1)%sampleEvery===0||i===trace.length-1){const s=c.stats();curve.push({i:i+1,hitRate:s.hitRate});}});
+  const s=c.stats();return{id:pol.id,name:pol.name,color:pol.color,hits:s.hits,misses:s.misses,evictions:s.evictions,
+   hitRate:s.hitRate,curve,contents:c.contents(),debug:c.debug?c.debug():null};
+ });
+}
+// UI
+const $=id=>document.getElementById(id);let trace=[],stepState=null;
+function currentTrace(){return generateWorkload($("workload").value,{n:+$("n").value,universe:+$("universe").value,
+ alpha:+$("alpha").value,seed:+$("seed").value,cap:+$("cap").value,custom:$("custom").value});}
+function renderContents(caches,lastKey,hitMap){
+ $("contents").innerHTML=caches.map(c=>{const dbg=c.debug?c.debug():null;
+  const slots=c.contents().map(k=>'<span class="slot'+(k===lastKey?(hitMap&&hitMap[c.policy]?" hit":" new"):"")+'">'+k+"</span>").join("");
+  const extra=dbg?(' <span class="note">T1=['+dbg.T1.join(",")+"] T2=["+dbg.T2.join(",")+"] |B1|="+dbg.B1.length+" |B2|="+dbg.B2.length+" p="+dbg.p.toFixed(1)+"</span>")
+    :(c.hand?(' <span class="note">指標→格 '+c.hand()+"，ref=["+c.refs().join(",")+"]</span>"):"");
+  return '<div class="pol"><b>'+c.policy.toUpperCase()+"</b>"+extra+'<div class="slots">'+(slots||'<span class="note">（空）</span>')+"</div></div>";}).join("");
+}
+function drawCurves(results){const c=$("chart");if(!c.getContext)return;const ctx=c.getContext("2d");if(!ctx)return;
+ ctx.clearRect(0,0,c.width,c.height);ctx.strokeStyle="#374151";
+ for(let g=0;g<=4;g++){const y=20+(c.height-50)*g/4;ctx.beginPath();ctx.moveTo(45,y);ctx.lineTo(c.width-10,y);ctx.stroke();
+  ctx.fillStyle="#9ca3af";ctx.font="11px sans-serif";ctx.fillText((100-25*g)+"%",8,y+4);}
+ const maxI=Math.max(1,...results.flatMap(r=>r.curve.map(p=>p.i)));
+ results.forEach(r=>{ctx.strokeStyle=r.color;ctx.lineWidth=r.id==="opt"?2.5:1.8;ctx.beginPath();
+  r.curve.forEach((p,i)=>{const x=45+(c.width-60)*p.i/maxI,y=20+(c.height-50)*(1-p.hitRate);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();});
+ $("legend").innerHTML=results.map(r=>'<span style="color:'+r.color+'">■ '+r.name+" "+(100*r.hitRate).toFixed(1)+"%</span>").join("　");
+}
+function race(){trace=currentTrace();const cap=+$("cap").value;
+ const results=runRace(trace,cap,{seed:+$("seed").value});
+ $("traceInfo").textContent="軌跡長度 "+trace.length+"，相異鍵 "+new Set(trace).size+" 個，容量 "+cap+" 格。前 30 個："+trace.slice(0,30).join(" ");
+ const best=Math.max(...results.filter(r=>r.id!=="opt").map(r=>r.hitRate));
+ document.querySelector("#tbl tbody").innerHTML=results.map(r=>"<tr><td>"+r.name+'</td><td>'+r.hits+"</td><td>"+r.misses+
+  '</td><td class="'+(r.hitRate===best?"best":"")+'">'+(100*r.hitRate).toFixed(2)+"%</td><td>"+r.evictions+"</td></tr>").join("");
+ drawCurves(results);
+ renderContents(POLICIES.map(p=>{const c=createCache(p.id,cap,{seed:+$("seed").value,trace});trace.forEach(k=>c.access(k));return c;}),null,null);
+ stepState=null;return results;
+}
+function stepInit(){trace=currentTrace();const cap=+$("cap").value;
+ stepState={i:0,caches:POLICIES.map(p=>createCache(p.id,cap,{seed:+$("seed").value,trace}))};
+ $("traceInfo").textContent="逐步模式：軌跡 "+trace.length+" 步，容量 "+cap+"。目前第 0 步。";
+ renderContents(stepState.caches,null,null);}
+function stepBy(k){if(!stepState)stepInit();let lastKey=null;const hitMap={};
+ for(let s=0;s<k&&stepState.i<trace.length;s++){lastKey=trace[stepState.i++];
+  stepState.caches.forEach(c=>{hitMap[c.policy]=c.access(lastKey);});}
+ $("traceInfo").textContent="逐步模式：第 "+stepState.i+" / "+trace.length+" 步，最近存取 "+lastKey+
+   "。命中率："+stepState.caches.map(c=>c.policy.toUpperCase()+" "+(100*c.stats().hitRate).toFixed(1)+"%").join("、");
+ renderContents(stepState.caches,lastKey,hitMap);}
+$("race").addEventListener("click",race);$("stepInit").addEventListener("click",stepInit);
+$("step").addEventListener("click",()=>stepBy(1));$("step50").addEventListener("click",()=>stepBy(50));
+window.__app={mulberry32,createCache,parseSequence,generateWorkload,runRace,POLICIES,race,stepInit,stepBy,
+ getTrace:()=>trace,getStepState:()=>stepState};
+race();
+</script>
+</body>
+</html>
